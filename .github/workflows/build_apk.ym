@@ -1,12 +1,14 @@
-name: Auto Setup & APK Builder
+name: Auto Setup and APK Builder
 
 on:
   push:
-    branches: [main, master]
+    branches:
+      - main
+      - master
   workflow_dispatch:
     inputs:
       job_id:
-        description: "Supabase Build Job UUID (leave empty for setup only)"
+        description: "Supabase Build Job UUID (empty = setup only)"
         required: false
         default: ""
         type: string
@@ -26,20 +28,23 @@ on:
         default: ""
         type: string
 
+permissions:
+  contents: write
+
 jobs:
   auto-setup:
     if: >-
       (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip ci]')) ||
       (github.event_name == 'workflow_dispatch' && github.event.inputs.job_id == '')
     runs-on: ubuntu-latest
-    permissions:
-      contents: write
 
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Create Backend, Render, Vercel & Supabase Files
+      - name: Create Server, Render, Vercel and Supabase Files
         run: |
           mkdir -p api
 
@@ -283,7 +288,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Commit & Push Generated Files
+      - name: Commit and Push Generated Files
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -301,7 +306,7 @@ jobs:
           distribution: temurin
           java-version: "17"
 
-      - name: Install ECJ & Zip
+      - name: Install ECJ and Zip
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq ecj zip curl
@@ -385,7 +390,7 @@ jobs:
           (pkg_dir / "MainActivity.java").write_text(main_java, encoding="utf-8")
           EOF
 
-      - name: Compile Resources, ECJ, D8 & Sign APK
+      - name: Compile Resources, ECJ, D8 and Sign APK
         env:
           JOB_ID: ${{ github.event.inputs.job_id }}
         run: |
@@ -414,7 +419,7 @@ jobs:
           path: app/app-${{ github.event.inputs.job_id }}.apk
           retention-days: 7
 
-      - name: Upload APK to Supabase & Mark Done
+      - name: Upload APK to Supabase and Mark Done
         env:
           JOB_ID: ${{ github.event.inputs.job_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
