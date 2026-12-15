@@ -39,14 +39,12 @@ jobs:
       - name: Checkout Repository
         uses: actions/checkout@v4
 
-      - name: Generate Backend, Render, Vercel & Supabase Files
+      - name: Create Backend, Render, Vercel & Supabase Files
         run: |
-          python3 - << 'EOF'
-          import base64, os, pathlib
+          mkdir -p api
 
-          pathlib.Path("api").mkdir(parents=True, exist_ok=True)
-
-          api_code = '''import base64
+          cat << 'PYEOF' > api/index.py
+          import base64
           import json
           import os
           from typing import Optional
@@ -154,11 +152,11 @@ jobs:
               elif text.startswith("/status"):
                   has_token = bool(await get_config("github_token", decrypt=False))
                   repo = await get_config("github_repo", decrypt=False) or "Not set"
-                  await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Token saved: {has_token}\\nRepo: {repo}"})
+                  await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Token saved: {has_token}\nRepo: {repo}"})
               else:
                   await tg_call(
                       "sendMessage",
-                      {"chat_id": chat_id, "text": "Commands:\\n/settoken <github_pat>\\n/setrepo <owner/repo>\\n/status"},
+                      {"chat_id": chat_id, "text": "Commands:\n/settoken <github_pat>\n/setrepo <owner/repo>\n/status"},
                   )
               return {"ok": True}
 
@@ -188,7 +186,7 @@ jobs:
                   project_b64 = base64.b64encode(json.dumps(payload_dict).encode()).decode() if payload_dict else ""
 
                   gh_res = await client.post(
-                      f"https://api.github.com/repos/{gh_repo}/actions/workflows/server.yml/dispatches",
+                      f"https://api.github.com/repos/{gh_repo}/actions/workflows/build_apk.yml/dispatches",
                       headers={
                           "Authorization": f"Bearer {gh_token}",
                           "Accept": "application/vnd.github+json",
@@ -221,24 +219,26 @@ jobs:
                   if not rows:
                       raise HTTPException(status_code=404, detail="Job not found")
                   return rows[0]
-          '''
+          PYEOF
 
-          # Dedent 10 spaces from api_code
-          clean_api = "\n".join(line[10:] if line.startswith("          ") else line for line in api_code.splitlines()) + "\n"
-          pathlib.Path("api/index.py").write_text(clean_api, encoding="utf-8")
+          cat << 'REQEOF' > requirements.txt
+          fastapi==0.115.6
+          uvicorn==0.34.0
+          httpx==0.28.1
+          cryptography==44.0.0
+          pydantic==2.10.4
+          REQEOF
 
-          pathlib.Path("requirements.txt").write_text(
-              "fastapi==0.115.6\nuvicorn==0.34.0\nhttpx==0.28.1\ncryptography==44.0.0\npydantic==2.10.4\n",
-              encoding="utf-8",
-          )
+          cat << 'VERCELEOF' > vercel.json
+          {
+            "rewrites": [
+              { "source": "/(.*)", "destination": "/api/index.py" }
+            ]
+          }
+          VERCELEOF
 
-          pathlib.Path("vercel.json").write_text(
-              '{\n  "rewrites": [\n    { "source": "/(.*)", "destination": "/api/index.py" }\n  ]\n}\n',
-              encoding="utf-8",
-          )
-
-          pathlib.Path("render.yaml").write_text(
-              """services:
+          cat << 'RENDEREOF' > render.yaml
+          services:
             - type: web
               name: web-apk-builder-api
               runtime: python
@@ -255,12 +255,10 @@ jobs:
                   sync: false
                 - key: ENCRYPTION_KEY
                   sync: false
-          """.replace("          ", ""),
-              encoding="utf-8",
-          )
+          RENDEREOF
 
-          pathlib.Path("supabase_schema.sql").write_text(
-              """create table if not exists bot_config (
+          cat << 'SQLEOF' > supabase_schema.sql
+          create table if not exists bot_config (
             key text primary key,
             value text not null,
             updated_at timestamp with time zone default now()
@@ -273,18 +271,17 @@ jobs:
             apk_url text,
             created_at timestamp with time zone default now()
           );
-          """,
-              encoding="utf-8",
-          )
+          SQLEOF
 
-          enc_key = base64.urlsafe_b64encode(os.urandom(32)).decode()
-          summary_path = os.environ.get("GITHUB_STEP_SUMMARY")
-          if summary_path:
-              with open(summary_path, "a", encoding="utf-8") as f:
-                  f.write("## Auto-Setup Complete\n\n")
-                  f.write("Copy this generated `ENCRYPTION_KEY` into your **Render** and **Vercel** Environment Variables:\n\n")
-                  f.write(f"```text\n{enc_key}\n```\n")
-          EOF
+          ENC_KEY=$(python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
+          {
+            echo "## Auto-Setup Complete"
+            echo ""
+            echo "Copy this ENCRYPTION_KEY into Render & Vercel Environment Variables:"
+            echo '```text'
+            echo "$ENC_KEY"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Commit & Push Generated Files
         run: |
@@ -313,8 +310,8 @@ jobs:
         run: |
           BT_VER=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
           PLAT_VER=$(ls -1 "$ANDROID_HOME/platforms" | sort -V | tail -n 1)
-          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/$BT_VER" >> $GITHUB_ENV
-          echo "ANDROID_JAR=$ANDROID_HOME/platforms/$PLAT_VER/android.jar" >> $GITHUB_ENV
+          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/$BT_VER" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/$PLAT_VER/android.jar" >> "$GITHUB_ENV"
 
       - name: Generate Android Project Files
         env:
@@ -418,35 +415,38 @@ jobs:
           retention-days: 7
 
       - name: Upload APK to Supabase & Mark Done
-        if: env.SUPABASE_URL != '' && env.SUPABASE_SERVICE_KEY != ''
         env:
           JOB_ID: ${{ github.event.inputs.job_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: |
-          APK_FILE="app/app-${JOB_ID}.apk"
-          curl -sf -X POST "${SUPABASE_URL}/storage/v1/object/apks/${JOB_ID}.apk" \
-            -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
-            -H "Content-Type: application/vnd.android.package-archive" \
-            -H "x-upsert: true" \
-            --data-binary "@${APK_FILE}"
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_SERVICE_KEY" ]; then
+            APK_FILE="app/app-${JOB_ID}.apk"
+            curl -sf -X POST "${SUPABASE_URL}/storage/v1/object/apks/${JOB_ID}.apk" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+              -H "Content-Type: application/vnd.android.package-archive" \
+              -H "x-upsert: true" \
+              --data-binary "@${APK_FILE}"
 
-          PUBLIC_URL="${SUPABASE_URL}/storage/v1/object/public/apks/${JOB_ID}.apk"
-          curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
-            -H "apikey: ${SUPABASE_SERVICE_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
-            -H "Content-Type: application/json" \
-            -d "{\"status\":\"done\",\"apk_url\":\"${PUBLIC_URL}\"}"
+            PUBLIC_URL="${SUPABASE_URL}/storage/v1/object/public/apks/${JOB_ID}.apk"
+            curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
+              -H "apikey: ${SUPABASE_SERVICE_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "{\"status\":\"done\",\"apk_url\":\"${PUBLIC_URL}\"}"
+          fi
 
       - name: Mark Build Failed in Supabase
-        if: failure() && env.SUPABASE_URL != '' && env.SUPABASE_SERVICE_KEY != ''
+        if: failure()
         env:
           JOB_ID: ${{ github.event.inputs.job_id }}
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
         run: |
-          curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
-            -H "apikey: ${SUPABASE_SERVICE_KEY}" \
-            -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
-            -H "Content-Type: application/json" \
-            -d '{"status":"failed"}'
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_SERVICE_KEY" ]; then
+            curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
+              -H "apikey: ${SUPABASE_SERVICE_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{"status":"failed"}'
+          fi
