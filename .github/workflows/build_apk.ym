@@ -1,0 +1,182 @@
+name: Build Android APK (ECJ + D8)
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Supabase Build Job UUID"
+        required: true
+        type: string
+      app_name:
+        description: "Android App Name"
+        required: false
+        default: "SketchPyApp"
+        type: string
+      package_name:
+        description: "Java Package Name"
+        required: false
+        default: "com.sketchpy.app"
+        type: string
+      project_b64:
+        description: "Optional Base64 JSON (layout_xml, main_activity_java)"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install ECJ & Zip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ecj zip curl
+
+      - name: Locate Android SDK Tools
+        run: |
+          BT_VER=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+          PLAT_VER=$(ls -1 "$ANDROID_HOME/platforms" | sort -V | tail -n 1)
+          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/$BT_VER" >> $GITHUB_ENV
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/$PLAT_VER/android.jar" >> $GITHUB_ENV
+
+      - name: Generate Android Project Files
+        env:
+          APP_NAME: ${{ github.event.inputs.app_name }}
+          PKG_NAME: ${{ github.event.inputs.package_name }}
+          PROJ_B64: ${{ github.event.inputs.project_b64 }}
+        run: |
+          python3 - << 'EOF'
+          import os, json, base64, pathlib
+
+          app_name = os.environ["APP_NAME"]
+          pkg = os.environ["PKG_NAME"]
+          b64 = os.environ.get("PROJ_B64", "").strip()
+          data = json.loads(base64.b64decode(b64).decode()) if b64 else {}
+
+          layout_xml = data.get("layout_xml") or f"""<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:gravity="center"
+              android:orientation="vertical"
+              android:padding="24dp">
+              <TextView
+                  android:id="@+id/titleText"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="Welcome to {app_name}"
+                  android:textSize="22sp" />
+          </LinearLayout>
+          """
+
+          main_java = data.get("main_activity_java") or f"""package {pkg};
+          import android.app.Activity;
+          import android.os.Bundle;
+
+          public class MainActivity extends Activity {{
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_main);
+              }}
+          }}
+          """
+
+          manifest = f"""<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="{pkg}"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+              <application android:label="{app_name}">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """
+
+          pkg_dir = pathlib.Path("app/src") / pkg.replace(".", "/")
+          (pathlib.Path("app/res/layout")).mkdir(parents=True, exist_ok=True)
+          pkg_dir.mkdir(parents=True, exist_ok=True)
+          pathlib.Path("app/gen").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("app/classes").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("app/dex").mkdir(parents=True, exist_ok=True)
+
+          pathlib.Path("app/AndroidManifest.xml").write_text(manifest, encoding="utf-8")
+          pathlib.Path("app/res/layout/activity_main.xml").write_text(layout_xml, encoding="utf-8")
+          (pkg_dir / "MainActivity.java").write_text(main_java, encoding="utf-8")
+          EOF
+
+      - name: Compile Resources, ECJ, D8 & Sign APK
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+        run: |
+          cd app
+          "$BUILD_TOOLS/aapt2" compile --dir res -o compiled_res.zip
+          "$BUILD_TOOLS/aapt2" link -o unsigned.apk -I "$ANDROID_JAR" \
+            --manifest AndroidManifest.xml --java gen compiled_res.zip --auto-add-overlay
+
+          ecj -1.8 -classpath "$ANDROID_JAR" -d classes $(find gen src -name "*.java")
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output dex $(find classes -name "*.class")
+          zip -j -u unsigned.apk dex/classes.dex
+
+          "$BUILD_TOOLS/zipalign" -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -v -keystore debug.keystore -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=SketchPy,O=Android,C=IN"
+
+          "$BUILD_TOOLS/apksigner" sign --ks debug.keystore \
+            --ks-pass pass:android --key-pass pass:android \
+            --out "app-${JOB_ID}.apk" aligned.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.job_id }}
+          path: app/app-${{ github.event.inputs.job_id }}.apk
+          retention-days: 7
+
+      - name: Upload APK to Supabase & Mark Done
+        if: env.SUPABASE_URL != '' && env.SUPABASE_SERVICE_KEY != ''
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          APK_FILE="app/app-${JOB_ID}.apk"
+          curl -sf -X POST "${SUPABASE_URL}/storage/v1/object/apks/${JOB_ID}.apk" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+            -H "Content-Type: application/vnd.android.package-archive" \
+            -H "x-upsert: true" \
+            --data-binary "@${APK_FILE}"
+
+          PUBLIC_URL="${SUPABASE_URL}/storage/v1/object/public/apks/${JOB_ID}.apk"
+          curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
+            -H "apikey: ${SUPABASE_SERVICE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+            -H "Content-Type: application/json" \
+            -d "{\"status\":\"done\",\"apk_url\":\"${PUBLIC_URL}\"}"
+
+      - name: Mark Build Failed in Supabase
+        if: failure() && env.SUPABASE_URL != '' && env.SUPABASE_SERVICE_KEY != ''
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
+            -H "apikey: ${SUPABASE_SERVICE_KEY}" \
+            -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+            -H "Content-Type: application/json" \
+            -d '{"status":"failed"}'
