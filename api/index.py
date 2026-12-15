@@ -61,6 +61,8 @@ async def get_config(key: str, decrypt: bool = False) -> Optional[str]:
 
 
 async def tg_call(method: str, payload: dict):
+    if not TELEGRAM_BOT_TOKEN:
+        return
     async with httpx.AsyncClient() as client:
         await client.post(
             f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
@@ -96,18 +98,15 @@ async def telegram_webhook(request: Request):
         await set_config("github_token", token, encrypt=True)
         if message_id:
             await tg_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
-        await tg_call("sendMessage", {"chat_id": chat_id, "text": "GitHub token encrypted & saved. Message deleted."})
-
+        await tg_call("sendMessage", {"chat_id": chat_id, "text": "GitHub token encrypted & saved."})
     elif text.startswith("/setrepo "):
         repo = text.split(" ", 1)[1].strip()
         await set_config("github_repo", repo, encrypt=False)
-        await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Target repo set to: {repo}"})
-
+        await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Target repo set: {repo}"})
     elif text.startswith("/status"):
         has_token = bool(await get_config("github_token", decrypt=False))
         repo = await get_config("github_repo", decrypt=False) or "Not set"
-        await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Token configured: {has_token}\nRepo: {repo}"})
-
+        await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Token saved: {has_token}\nRepo: {repo}"})
     else:
         await tg_call(
             "sendMessage",
@@ -124,7 +123,6 @@ async def trigger_build(req: BuildRequest):
         raise HTTPException(status_code=503, detail="Builder not configured via Telegram bot yet.")
 
     async with httpx.AsyncClient() as client:
-        # 1. Create job in Supabase
         job_res = await client.post(
             f"{SUPABASE_URL}/rest/v1/build_jobs",
             headers=sb_headers(),
@@ -133,18 +131,14 @@ async def trigger_build(req: BuildRequest):
         job_res.raise_for_status()
         job_id = job_res.json()[0]["id"]
 
-        # 2. Encode optional custom code/layout
         payload_dict = {
-            k: v
-            for k, v in {
+            k: v for k, v in {
                 "layout_xml": req.layout_xml,
                 "main_activity_java": req.main_activity_java,
-            }.items()
-            if v
+            }.items() if v
         }
         project_b64 = base64.b64encode(json.dumps(payload_dict).encode()).decode() if payload_dict else ""
 
-        # 3. Trigger GitHub Actions workflow_dispatch
         gh_res = await client.post(
             f"https://api.github.com/repos/{gh_repo}/actions/workflows/build_apk.yml/dispatches",
             headers={
