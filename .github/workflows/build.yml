@@ -1,0 +1,457 @@
+name: Auto Setup and APK Builder
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Supabase Build Job UUID (empty = setup only)"
+        required: false
+        default: ""
+        type: string
+      app_name:
+        description: "Android App Name"
+        required: false
+        default: "SketchPyApp"
+        type: string
+      package_name:
+        description: "Java Package Name"
+        required: false
+        default: "com.sketchpy.app"
+        type: string
+      project_b64:
+        description: "Optional Base64 JSON (layout_xml, main_activity_java)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  auto-setup:
+    if: >-
+      (github.event_name == 'push' && !contains(github.event.head_commit.message, '[skip ci]')) ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.job_id == '')
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create Server, Render, Vercel and Supabase Files
+        run: |
+          mkdir -p api
+
+          cat << 'PYEOF' > api/index.py
+          import base64
+          import json
+          import os
+          from typing import Optional
+
+          import httpx
+          from cryptography.fernet import Fernet
+          from fastapi import FastAPI, HTTPException, Request
+          from fastapi.middleware.cors import CORSMiddleware
+          from pydantic import BaseModel
+
+          app = FastAPI(title="Web APK Builder API")
+          app.add_middleware(
+              CORSMiddleware,
+              allow_origins=["*"],
+              allow_methods=["*"],
+              allow_headers=["*"],
+          )
+
+          TELEGRAM_BOT_TOKEN = os.environ.get("TELEGRAM_BOT_TOKEN", "")
+          ADMIN_CHAT_ID = str(os.environ.get("ADMIN_CHAT_ID", ""))
+          SUPABASE_URL = os.environ.get("SUPABASE_URL", "").rstrip("/")
+          SUPABASE_SERVICE_KEY = os.environ.get("SUPABASE_SERVICE_KEY", "")
+          ENCRYPTION_KEY = os.environ.get("ENCRYPTION_KEY", "")
+
+          fernet = Fernet(ENCRYPTION_KEY.encode()) if ENCRYPTION_KEY else None
+
+
+          def sb_headers() -> dict:
+              return {
+                  "apikey": SUPABASE_SERVICE_KEY,
+                  "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+                  "Content-Type": "application/json",
+                  "Prefer": "return=representation",
+              }
+
+
+          async def set_config(key: str, raw_value: str, encrypt: bool = False):
+              value = fernet.encrypt(raw_value.encode()).decode() if (encrypt and fernet) else raw_value
+              async with httpx.AsyncClient() as client:
+                  r = await client.post(
+                      f"{SUPABASE_URL}/rest/v1/bot_config?on_conflict=key",
+                      headers={**sb_headers(), "Prefer": "resolution=merge-duplicates"},
+                      json={"key": key, "value": value},
+                  )
+                  r.raise_for_status()
+
+
+          async def get_config(key: str, decrypt: bool = False) -> Optional[str]:
+              async with httpx.AsyncClient() as client:
+                  r = await client.get(
+                      f"{SUPABASE_URL}/rest/v1/bot_config?key=eq.{key}&select=value",
+                      headers=sb_headers(),
+                  )
+                  r.raise_for_status()
+                  rows = r.json()
+                  if not rows:
+                      return None
+                  val = rows[0]["value"]
+                  return fernet.decrypt(val.encode()).decode() if (decrypt and fernet) else val
+
+
+          async def tg_call(method: str, payload: dict):
+              if not TELEGRAM_BOT_TOKEN:
+                  return
+              async with httpx.AsyncClient() as client:
+                  await client.post(
+                      f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/{method}",
+                      json=payload,
+                  )
+
+
+          class BuildRequest(BaseModel):
+              app_name: str = "SketchPyApp"
+              package_name: str = "com.sketchpy.app"
+              layout_xml: Optional[str] = None
+              main_activity_java: Optional[str] = None
+
+
+          @app.get("/")
+          async def health():
+              return {"ok": True, "service": "web-apk-builder"}
+
+
+          @app.post("/telegram/webhook")
+          async def telegram_webhook(request: Request):
+              update = await request.json()
+              msg = update.get("message") or {}
+              chat_id = str(msg.get("chat", {}).get("id", ""))
+              message_id = msg.get("message_id")
+              text = (msg.get("text") or "").strip()
+
+              if not chat_id or chat_id != ADMIN_CHAT_ID:
+                  return {"ok": True}
+
+              if text.startswith("/settoken "):
+                  token = text.split(" ", 1)[1].strip()
+                  await set_config("github_token", token, encrypt=True)
+                  if message_id:
+                      await tg_call("deleteMessage", {"chat_id": chat_id, "message_id": message_id})
+                  await tg_call("sendMessage", {"chat_id": chat_id, "text": "GitHub token encrypted & saved."})
+              elif text.startswith("/setrepo "):
+                  repo = text.split(" ", 1)[1].strip()
+                  await set_config("github_repo", repo, encrypt=False)
+                  await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Target repo set: {repo}"})
+              elif text.startswith("/status"):
+                  has_token = bool(await get_config("github_token", decrypt=False))
+                  repo = await get_config("github_repo", decrypt=False) or "Not set"
+                  await tg_call("sendMessage", {"chat_id": chat_id, "text": f"Token saved: {has_token}\nRepo: {repo}"})
+              else:
+                  await tg_call(
+                      "sendMessage",
+                      {"chat_id": chat_id, "text": "Commands:\n/settoken <github_pat>\n/setrepo <owner/repo>\n/status"},
+                  )
+              return {"ok": True}
+
+
+          @app.post("/build")
+          async def trigger_build(req: BuildRequest):
+              gh_token = await get_config("github_token", decrypt=True)
+              gh_repo = await get_config("github_repo", decrypt=False)
+              if not gh_token or not gh_repo:
+                  raise HTTPException(status_code=503, detail="Builder not configured via Telegram bot yet.")
+
+              async with httpx.AsyncClient() as client:
+                  job_res = await client.post(
+                      f"{SUPABASE_URL}/rest/v1/build_jobs",
+                      headers=sb_headers(),
+                      json={"app_name": req.app_name, "status": "queued"},
+                  )
+                  job_res.raise_for_status()
+                  job_id = job_res.json()[0]["id"]
+
+                  payload_dict = {
+                      k: v for k, v in {
+                          "layout_xml": req.layout_xml,
+                          "main_activity_java": req.main_activity_java,
+                      }.items() if v
+                  }
+                  project_b64 = base64.b64encode(json.dumps(payload_dict).encode()).decode() if payload_dict else ""
+
+                  gh_res = await client.post(
+                      f"https://api.github.com/repos/{gh_repo}/actions/workflows/build_apk.yml/dispatches",
+                      headers={
+                          "Authorization": f"Bearer {gh_token}",
+                          "Accept": "application/vnd.github+json",
+                      },
+                      json={
+                          "ref": "main",
+                          "inputs": {
+                              "job_id": job_id,
+                              "app_name": req.app_name,
+                              "package_name": req.package_name,
+                              "project_b64": project_b64,
+                          },
+                      },
+                  )
+                  if gh_res.status_code not in (200, 204):
+                      raise HTTPException(status_code=502, detail=f"GitHub trigger failed: {gh_res.text}")
+
+              return {"job_id": job_id, "status": "queued"}
+
+
+          @app.get("/status/{job_id}")
+          async def build_status(job_id: str):
+              async with httpx.AsyncClient() as client:
+                  r = await client.get(
+                      f"{SUPABASE_URL}/rest/v1/build_jobs?id=eq.{job_id}&select=id,app_name,status,apk_url,created_at",
+                      headers=sb_headers(),
+                  )
+                  r.raise_for_status()
+                  rows = r.json()
+                  if not rows:
+                      raise HTTPException(status_code=404, detail="Job not found")
+                  return rows[0]
+          PYEOF
+
+          cat << 'REQEOF' > requirements.txt
+          fastapi==0.115.6
+          uvicorn==0.34.0
+          httpx==0.28.1
+          cryptography==44.0.0
+          pydantic==2.10.4
+          REQEOF
+
+          cat << 'VERCELEOF' > vercel.json
+          {
+            "rewrites": [
+              { "source": "/(.*)", "destination": "/api/index.py" }
+            ]
+          }
+          VERCELEOF
+
+          cat << 'RENDEREOF' > render.yaml
+          services:
+            - type: web
+              name: web-apk-builder-api
+              runtime: python
+              buildCommand: pip install -r requirements.txt
+              startCommand: uvicorn api.index:app --host 0.0.0.0 --port $PORT
+              envVars:
+                - key: TELEGRAM_BOT_TOKEN
+                  sync: false
+                - key: ADMIN_CHAT_ID
+                  sync: false
+                - key: SUPABASE_URL
+                  sync: false
+                - key: SUPABASE_SERVICE_KEY
+                  sync: false
+                - key: ENCRYPTION_KEY
+                  sync: false
+          RENDEREOF
+
+          cat << 'SQLEOF' > supabase_schema.sql
+          create table if not exists bot_config (
+            key text primary key,
+            value text not null,
+            updated_at timestamp with time zone default now()
+          );
+
+          create table if not exists build_jobs (
+            id uuid primary key default gen_random_uuid(),
+            app_name text not null,
+            status text default 'queued',
+            apk_url text,
+            created_at timestamp with time zone default now()
+          );
+          SQLEOF
+
+          ENC_KEY=$(python3 -c "import base64, os; print(base64.urlsafe_b64encode(os.urandom(32)).decode())")
+          {
+            echo "## Auto-Setup Complete"
+            echo ""
+            echo "Copy this ENCRYPTION_KEY into Render & Vercel Environment Variables:"
+            echo '```text'
+            echo "$ENC_KEY"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit and Push Generated Files
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add api/index.py requirements.txt vercel.json render.yaml supabase_schema.sql
+          git diff --staged --quiet || (git commit -m "Auto-create Render & Vercel backend sources [skip ci]" && git push)
+
+  build-apk:
+    if: github.event_name == 'workflow_dispatch' && github.event.inputs.job_id != ''
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install ECJ and Zip
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq ecj zip curl
+
+      - name: Locate Android SDK Tools
+        run: |
+          BT_VER=$(ls -1 "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+          PLAT_VER=$(ls -1 "$ANDROID_HOME/platforms" | sort -V | tail -n 1)
+          echo "BUILD_TOOLS=$ANDROID_HOME/build-tools/$BT_VER" >> "$GITHUB_ENV"
+          echo "ANDROID_JAR=$ANDROID_HOME/platforms/$PLAT_VER/android.jar" >> "$GITHUB_ENV"
+
+      - name: Generate Android Project Files
+        env:
+          APP_NAME: ${{ github.event.inputs.app_name }}
+          PKG_NAME: ${{ github.event.inputs.package_name }}
+          PROJ_B64: ${{ github.event.inputs.project_b64 }}
+        run: |
+          python3 - << 'EOF'
+          import os, json, base64, pathlib
+
+          app_name = os.environ["APP_NAME"]
+          pkg = os.environ["PKG_NAME"]
+          b64 = os.environ.get("PROJ_B64", "").strip()
+          data = json.loads(base64.b64decode(b64).decode()) if b64 else {}
+
+          layout_xml = data.get("layout_xml") or f"""<?xml version="1.0" encoding="utf-8"?>
+          <LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+              android:layout_width="match_parent"
+              android:layout_height="match_parent"
+              android:gravity="center"
+              android:orientation="vertical"
+              android:padding="24dp">
+              <TextView
+                  android:id="@+id/titleText"
+                  android:layout_width="wrap_content"
+                  android:layout_height="wrap_content"
+                  android:text="Welcome to {app_name}"
+                  android:textSize="22sp" />
+          </LinearLayout>
+          """
+
+          main_java = data.get("main_activity_java") or f"""package {pkg};
+          import android.app.Activity;
+          import android.os.Bundle;
+
+          public class MainActivity extends Activity {{
+              @Override
+              protected void onCreate(Bundle savedInstanceState) {{
+                  super.onCreate(savedInstanceState);
+                  setContentView(R.layout.activity_main);
+              }}
+          }}
+          """
+
+          manifest = f"""<?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+              package="{pkg}"
+              android:versionCode="1"
+              android:versionName="1.0">
+              <uses-sdk android:minSdkVersion="21" android:targetSdkVersion="34" />
+              <application android:label="{app_name}">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          """
+
+          pkg_dir = pathlib.Path("app/src") / pkg.replace(".", "/")
+          pathlib.Path("app/res/layout").mkdir(parents=True, exist_ok=True)
+          pkg_dir.mkdir(parents=True, exist_ok=True)
+          pathlib.Path("app/gen").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("app/classes").mkdir(parents=True, exist_ok=True)
+          pathlib.Path("app/dex").mkdir(parents=True, exist_ok=True)
+
+          pathlib.Path("app/AndroidManifest.xml").write_text(manifest, encoding="utf-8")
+          pathlib.Path("app/res/layout/activity_main.xml").write_text(layout_xml, encoding="utf-8")
+          (pkg_dir / "MainActivity.java").write_text(main_java, encoding="utf-8")
+          EOF
+
+      - name: Compile Resources, ECJ, D8 and Sign APK
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+        run: |
+          cd app
+          "$BUILD_TOOLS/aapt2" compile --dir res -o compiled_res.zip
+          "$BUILD_TOOLS/aapt2" link -o unsigned.apk -I "$ANDROID_JAR" \
+            --manifest AndroidManifest.xml --java gen compiled_res.zip --auto-add-overlay
+
+          ecj -1.8 -classpath "$ANDROID_JAR" -d classes $(find gen src -name "*.java")
+          "$BUILD_TOOLS/d8" --lib "$ANDROID_JAR" --output dex $(find classes -name "*.class")
+          zip -j -u unsigned.apk dex/classes.dex
+
+          "$BUILD_TOOLS/zipalign" -f 4 unsigned.apk aligned.apk
+          keytool -genkeypair -v -keystore debug.keystore -storepass android \
+            -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=SketchPy,O=Android,C=IN"
+
+          "$BUILD_TOOLS/apksigner" sign --ks debug.keystore \
+            --ks-pass pass:android --key-pass pass:android \
+            --out "app-${JOB_ID}.apk" aligned.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: apk-${{ github.event.inputs.job_id }}
+          path: app/app-${{ github.event.inputs.job_id }}.apk
+          retention-days: 7
+
+      - name: Upload APK to Supabase and Mark Done
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_SERVICE_KEY" ]; then
+            APK_FILE="app/app-${JOB_ID}.apk"
+            curl -sf -X POST "${SUPABASE_URL}/storage/v1/object/apks/${JOB_ID}.apk" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+              -H "Content-Type: application/vnd.android.package-archive" \
+              -H "x-upsert: true" \
+              --data-binary "@${APK_FILE}"
+
+            PUBLIC_URL="${SUPABASE_URL}/storage/v1/object/public/apks/${JOB_ID}.apk"
+            curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
+              -H "apikey: ${SUPABASE_SERVICE_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+              -H "Content-Type: application/json" \
+              -d "{\"status\":\"done\",\"apk_url\":\"${PUBLIC_URL}\"}"
+          fi
+
+      - name: Mark Build Failed in Supabase
+        if: failure()
+        env:
+          JOB_ID: ${{ github.event.inputs.job_id }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+        run: |
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_SERVICE_KEY" ]; then
+            curl -sf -X PATCH "${SUPABASE_URL}/rest/v1/build_jobs?id=eq.${JOB_ID}" \
+              -H "apikey: ${SUPABASE_SERVICE_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_SERVICE_KEY}" \
+              -H "Content-Type: application/json" \
+              -d '{"status":"failed"}'
+          fi
